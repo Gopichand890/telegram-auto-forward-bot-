@@ -66,7 +66,7 @@ def env_int(name, default):
         return default
 
 
-VERSION = "2026-12-29-fast5"
+VERSION = "2026-12-29-fast6"
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 API_ID = os.getenv("API_ID", "").strip()
 API_HASH = os.getenv("API_HASH", "").strip()
@@ -311,6 +311,10 @@ FILTER_LABELS = {
 
 
 def is_photo_or_video(message):
+    # Animated stickers and GIFs are video documents in Telegram, so
+    # message.video is set for them too; exclude them explicitly.
+    if getattr(message, "sticker", None) or getattr(message, "gif", None):
+        return False
     return bool(
         getattr(message, "photo", None)
         or getattr(message, "video", None)
