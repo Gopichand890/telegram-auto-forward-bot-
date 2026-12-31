@@ -69,7 +69,7 @@ def env_int(name, default):
         return default
 
 
-VERSION = "2026-12-31-menu1"
+VERSION = "2026-12-31-menu2"
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 API_ID = os.getenv("API_ID", "").strip()
 API_HASH = os.getenv("API_HASH", "").strip()
@@ -1184,6 +1184,21 @@ def main_menu():
     ]
 
 
+def reply_keyboard():
+    """Persistent bottom buttons, like other bots show."""
+    return [
+        [Button.text("➕ Add forwarding", resize=True, persistent=True)],
+        [Button.text("📋 My forwardings", resize=True, persistent=True),
+         Button.text("📊 Status", resize=True, persistent=True)],
+        [Button.text("📈 Stats", resize=True, persistent=True),
+         Button.text("🆕 New posts", resize=True, persistent=True)],
+        [Button.text("⏸ Pause all", resize=True, persistent=True),
+         Button.text("▶️ Resume all", resize=True, persistent=True)],
+        [Button.text("⚙️ Speed", resize=True, persistent=True),
+         Button.text("❓ Help", resize=True, persistent=True)],
+    ]
+
+
 def job_buttons(job):
     jid = job["id"]
     rows = []
@@ -1318,6 +1333,8 @@ async def start(event):
         await event.respond("This is a private bot.")
         return
     conversation.pop(event.sender_id, None)
+    await event.respond("⌨️ Bottom buttons are ON - tap any button below.",
+                        buttons=reply_keyboard())
     await event.respond(
         "👋 Telegram Auto-Forwarder\n\n"
         f"I forward old + new posts at {state['speed']} posts/minute, "
@@ -1381,7 +1398,7 @@ async def maxsize_cmd(event):
 async def speed_cmd(event):
     if not is_allowed(event.sender_id):
         return
-    value = event.pattern_match.group(1)
+    value = event.pattern_match.group(1) if event.pattern_match else None
     if value:
         state["speed"] = clamp_speed(int(value))
         save()
@@ -1522,6 +1539,44 @@ async def conversation_handler(event):
         return
     text = (event.text or "").strip()
     if text.startswith("/"):
+        return
+    if text == "➕ Add forwarding":
+        conversation[event.sender_id] = {"step": "source"}
+        await event.respond(
+            "Step 1 of 2: send the SOURCE channel/group.\n\n"
+            "Send its @username, a t.me link to any of its posts, or its "
+            "invite link (t.me/+...) if you already joined it. "
+            "Your account must have joined it.\n\nSend /cancel to stop.")
+        return
+    if text == "📋 My forwardings":
+        await show_list(event, edit=False)
+        return
+    if text == "📊 Status":
+        await status_cmd(event)
+        return
+    if text == "📈 Stats":
+        await stats_cmd(event)
+        return
+    if text == "⏸ Pause all":
+        await pauseall_cmd(event)
+        return
+    if text == "▶️ Resume all":
+        await resumeall_cmd(event)
+        return
+    if text == "🆕 New posts":
+        lines = [f"#{j['id']} {j['source']['title']}: "
+                 f"{'ON' if j['live'] else 'OFF'}" for j in state["jobs"]]
+        await event.respond(
+            "🆕 New posts auto-forward:\n"
+            + ("\n".join(lines) or "No forwardings yet.")
+            + "\n\nSend /newposts on or /newposts off to set ALL.",
+            buttons=main_menu())
+        return
+    if text == "⚙️ Speed":
+        await speed_cmd(event)
+        return
+    if text == "❓ Help":
+        await help_cmd(event)
         return
     convo = conversation.get(event.sender_id)
     if not convo:
