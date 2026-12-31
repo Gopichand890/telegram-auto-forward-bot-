@@ -34,6 +34,7 @@ from dotenv import load_dotenv
 from telethon import Button, TelegramClient, events, utils
 from telethon.errors import FloodWaitError
 from telethon.sessions import StringSession
+from telethon.tl.functions.bots import SetBotCommandsRequest
 from telethon.tl.functions.messages import CheckChatInviteRequest
 from telethon.tl.types import (
     Channel,
@@ -42,6 +43,8 @@ from telethon.tl.types import (
     InputPeerChannel,
     InputPeerChat,
     InputPeerUser,
+    BotCommand,
+    BotCommandScopeDefault,
     MessageMediaDocument,
     MessageMediaPhoto,
     User,
@@ -66,7 +69,7 @@ def env_int(name, default):
         return default
 
 
-VERSION = "2026-12-29-fast6"
+VERSION = "2026-12-31-menu1"
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 API_ID = os.getenv("API_ID", "").strip()
 API_HASH = os.getenv("API_HASH", "").strip()
@@ -1150,6 +1153,11 @@ HELP = (
     "/status - what is running now\n"
     "/speed 20 - posts per minute (1-30, now {speed})\n"
     "/maxsize 50 - skip files over 50 MB (0 = off)\n"
+    "/pauseall - pause all old-post forwarding\n"
+    "/resumeall - resume all paused forwarding\n"
+    "/newposts on - new posts auto-forward ON for all (off = stop)\n"
+    "/stats - total forwarded / skipped / failed\n"
+    "/menu - main menu buttons\n"
     "/cancel - cancel adding a forwarding\n\n"
     "Good to know:\n"
     "• You must have joined the source. For a destination channel, "
@@ -1383,6 +1391,83 @@ async def speed_cmd(event):
         "Send /speed 20 to change it (1-30).",
         buttons=main_menu(),
     )
+
+
+@bot.on(events.NewMessage(pattern=r"^/pauseall\b"))
+async def pauseall_cmd(event):
+    if not is_allowed(event.sender_id):
+        return
+    n = 0
+    for job in state["jobs"]:
+        if job["status"] == "running_old":
+            job["status"] = "paused_old"
+            n += 1
+    save()
+    await event.respond(
+        f"⏸ Paused {n} running forwarding(s). Your place is saved. "
+        "Send /resumeall to continue.", buttons=main_menu())
+
+
+@bot.on(events.NewMessage(pattern=r"^/resumeall\b"))
+async def resumeall_cmd(event):
+    if not is_allowed(event.sender_id):
+        return
+    n = 0
+    for job in state["jobs"]:
+        if job["status"] == "paused_old":
+            start_old(job)
+            n += 1
+    await event.respond(
+        f"▶️ Resumed {n} paused forwarding(s).", buttons=main_menu())
+
+
+@bot.on(events.NewMessage(pattern=r"^/newposts(?:\s+(on|off))?\s*$"))
+async def newposts_cmd(event):
+    if not is_allowed(event.sender_id):
+        return
+    arg = event.pattern_match.group(1)
+    if arg is None:
+        lines = [f"#{j['id']} {j['source']['title']}: "
+                 f"{'ON' if j['live'] else 'OFF'}" for j in state["jobs"]]
+        await event.respond(
+            "🆕 New posts auto-forward:\n" + ("\n".join(lines) or "No forwardings yet.")
+            + "\n\nSend /newposts on or /newposts off to set ALL.",
+            buttons=main_menu())
+        return
+    on = arg == "on"
+    for job in state["jobs"]:
+        job["live"] = on
+        if on and not job["live_last_id"]:
+            job["live_last_id"] = await latest_message_id(job)
+        if not on:
+            job["pending_live_ids"] = []
+    save()
+    if on:
+        for job in state["jobs"]:
+            ensure_live_worker(job)
+    await event.respond(
+        f"🆕 New posts auto-forward {'ON' if on else 'OFF'} for all "
+        f"{len(state['jobs'])} forwarding(s).", buttons=main_menu())
+
+
+@bot.on(events.NewMessage(pattern=r"^/stats\b"))
+async def stats_cmd(event):
+    if not is_allowed(event.sender_id):
+        return
+    f = sum(j["forwarded"] for j in state["jobs"])
+    sk = sum(j["skipped"] for j in state["jobs"])
+    fa = sum(j["failed"] for j in state["jobs"])
+    running = sum(1 for j in state["jobs"] if j["status"] == "running_old")
+    paused = sum(1 for j in state["jobs"] if j["status"] == "paused_old")
+    live = sum(1 for j in state["jobs"] if j["live"])
+    await event.respond(
+        f"📈 Total stats\n\nForwardings: {len(state['jobs'])} "
+        f"(running {running}, paused {paused}, new-posts ON {live})\n"
+        f"Forwarded: {f}\nSkipped: {sk}\nFailed: {fa}\n"
+        f"Speed: {state['speed']} posts/minute"
+        + (f"\nSkipping files over {state['max_mb']} MB" if state.get("max_mb") else "")
+        + f"\nVersion: {VERSION}",
+        buttons=main_menu())
 
 
 @bot.on(events.NewMessage(pattern=r"^/cancel\b"))
@@ -1732,6 +1817,29 @@ async def main():
         f"Speed {state['speed']} posts/minute, "
         f"{len(state['jobs'])} forwarding(s) saved."
     )
+
+
+    # Blue Menu button (bottom-left) with all commands.
+    try:
+        await bot(SetBotCommandsRequest(
+            scope=BotCommandScopeDefault(), lang_code="",
+            commands=[
+                BotCommand("menu", "Main menu buttons"),
+                BotCommand("add", "Add forwarding (source then destination)"),
+                BotCommand("list", "My forwardings - start / pause / settings"),
+                BotCommand("status", "What is running now"),
+                BotCommand("stats", "Total forwarded / skipped / failed"),
+                BotCommand("pauseall", "Pause all old-post forwarding"),
+                BotCommand("resumeall", "Resume all paused forwarding"),
+                BotCommand("newposts", "New posts auto-forward on/off for all"),
+                BotCommand("speed", "Posts per minute, e.g. /speed 30"),
+                BotCommand("maxsize", "Skip big files, e.g. /maxsize 50 (0=off)"),
+                BotCommand("cancel", "Cancel adding a forwarding"),
+                BotCommand("help", "How to use this bot"),
+            ]))
+        print("Menu commands set.")
+    except Exception as exc:
+        print(f"Could not set menu commands: {exc}")
 
     # Resume work that was running when the bot last stopped.
     for job in state["jobs"]:
