@@ -24,6 +24,7 @@ your SESSION_STRING - it is equivalent to being logged in as you.
 """
 
 import asyncio
+import hashlib
 import json
 import os
 import shutil
@@ -34,6 +35,8 @@ from dotenv import load_dotenv
 from telethon import Button, TelegramClient, events, utils
 from telethon.errors import FloodWaitError
 from telethon.sessions import StringSession
+from telethon.tl import functions as tl_functions
+from telethon.tl import types as tl_types
 from telethon.tl.functions.bots import SetBotCommandsRequest
 from telethon.tl.functions.messages import CheckChatInviteRequest
 from telethon.tl.types import (
@@ -69,7 +72,7 @@ def env_int(name, default):
         return default
 
 
-VERSION = "2026-12-31-menu2"
+VERSION = "2027-01-01-preview1"
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 API_ID = os.getenv("API_ID", "").strip()
 API_HASH = os.getenv("API_HASH", "").strip()
@@ -523,6 +526,71 @@ async def download_message(message, folder, progress=None):
     return path
 
 
+def original_attributes(message):
+    """Keep the source video/audio metadata (duration, width, height)
+    when re-uploading. Without this Telethon sends duration=0, 1x1,
+    which shows as a blank preview with 0:00 in Telegram."""
+    doc = getattr(getattr(message, "media", None), "document", None)
+    attrs = list(getattr(doc, "attributes", None) or [])
+    for attr in attrs:
+        if isinstance(attr, tl_types.DocumentAttributeVideo):
+            attr.supports_streaming = True
+    return attrs or None
+
+
+async def download_thumbnail(message, folder):
+    """Download the source post's own preview image, if it has one."""
+    doc = getattr(getattr(message, "media", None), "document", None)
+    if not doc or not getattr(doc, "thumbs", None):
+        return None
+    path = os.path.join(folder, f"thumb_{message.id}.jpg")
+    try:
+        result = await user.download_media(message, file=path, thumb=-1)
+    except Exception:
+        return None
+    if result and os.path.isfile(path) and 0 < os.path.getsize(path) <= 200_000:
+        return path
+    return None
+
+
+async def send_album_preserving(dest, messages, paths, thumbs,
+                                caption, entities, progress):
+    """Send an album keeping each video's duration/size/preview.
+    Telethon's built-in album sender drops attributes and thumbs,
+    so build the multi-media request ourselves."""
+    media = []
+    for index, (message, path, thumb) in enumerate(
+            zip(messages, paths, thumbs)):
+        force_doc = (
+            isinstance(message.media, MessageMediaDocument)
+            and not (message.video or message.audio or message.voice
+                     or message.gif or message.sticker)
+        )
+        _handle, uploaded, _is_image = await user._file_to_media(
+            path,
+            force_document=force_doc,
+            attributes=original_attributes(message),
+            thumb=thumb,
+            supports_streaming=bool(message.video),
+            progress_callback=progress_callback(progress),
+        )
+        result = await user(tl_functions.messages.UploadMediaRequest(
+            dest, media=uploaded))
+        if getattr(result, "photo", None) is not None:
+            fm = utils.get_input_media(result.photo)
+        else:
+            fm = utils.get_input_media(
+                result.document,
+                supports_streaming=bool(message.video))
+        media.append(tl_types.InputSingleMedia(
+            fm,
+            message=caption if index == 0 else "",
+            entities=entities if index == 0 else None,
+        ))
+    await user(tl_functions.messages.SendMultiMediaRequest(
+        dest, multi_media=media))
+
+
 async def send_manual(job, messages, strip_caption=False):
     """Download + re-upload. Used when the source blocks forwarding,
     and to remove captions (a native copy/forward keeps them)."""
@@ -560,6 +628,9 @@ async def send_manual(job, messages, strip_caption=False):
         paths = list(await asyncio.gather(*(
             download_message(m, tmpdir, progress) for m in messages
         )))
+        thumbs = list(await asyncio.gather(*(
+            download_thumbnail(m, tmpdir) for m in messages
+        )))
         progress.update(
             phase="uploading", bytes=0, started_at=None,
             last=time.monotonic(), shown_at=0,
@@ -570,22 +641,31 @@ async def send_manual(job, messages, strip_caption=False):
             and not (m.video or m.audio or m.voice or m.gif or m.sticker)
             for m in messages
         )
-        await run_with_stall_timeout(
-            user.send_file(
-                dest,
-                paths if len(paths) > 1 else paths[0],
-                caption=caption,
-                formatting_entities=entities,
-                force_document=force_doc,
-                supports_streaming=bool(first.video),
-                voice_note=bool(first.voice) if len(messages) == 1 else False,
-                video_note=bool(first.video_note)
-                if len(messages) == 1 else False,
-                part_size_kb=512,
-                progress_callback=progress_callback(progress),
-            ),
-            progress,
-        )
+        if len(paths) > 1:
+            await run_with_stall_timeout(
+                send_album_preserving(
+                    dest, messages, paths, thumbs,
+                    caption, entities, progress),
+                progress,
+            )
+        else:
+            await run_with_stall_timeout(
+                user.send_file(
+                    dest,
+                    paths[0],
+                    caption=caption,
+                    formatting_entities=entities,
+                    force_document=force_doc,
+                    attributes=original_attributes(first),
+                    thumb=thumbs[0],
+                    supports_streaming=bool(first.video),
+                    voice_note=bool(first.voice),
+                    video_note=bool(first.video_note),
+                    part_size_kb=512,
+                    progress_callback=progress_callback(progress),
+                ),
+                progress,
+            )
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
@@ -663,6 +743,30 @@ async def send_once(job, messages):
         await send_manual(job, messages)
 
 
+def duplicate_keys(messages):
+    """Fingerprint each post so the same photo/video/text is not
+    sent twice to the same destination, even from different sources."""
+    keys = []
+    for m in messages:
+        media = getattr(m, "media", None)
+        photo = getattr(media, "photo", None)
+        doc = getattr(media, "document", None)
+        if photo is not None and getattr(photo, "id", None):
+            keys.append(f"photo:{photo.id}")
+        elif doc is not None and getattr(doc, "id", None):
+            keys.append(f"doc:{doc.id}:{getattr(doc, 'size', 0)}")
+        elif (m.text or "").strip():
+            norm = " ".join((m.text or "").lower().split())
+            keys.append("text:" + hashlib.sha1(norm.encode()).hexdigest())
+    return keys
+
+
+def seen_for(job):
+    seen = state.setdefault("seen_media", {})
+    return seen.setdefault(str(job["destination"]["chat_id"]), [])
+
+
+
 async def send_post(job, messages, should_stop):
     """Send one post (or album) at the set rate, with retries.
 
@@ -687,6 +791,15 @@ async def send_post(job, messages, should_stop):
                 save()
                 return "skipped"
 
+    dup_keys = duplicate_keys(messages)
+    if state.get("skip_duplicates", True) and dup_keys:
+        seen = seen_for(job)
+        if all(k in seen for k in dup_keys):
+            job["last_error"] = (
+                f"Skipped duplicate message {messages[0].id}: "
+                "already in the destination (/duplicates off = allow)")
+            save()
+            return "skipped"
     job["current"] = f"waiting to send message {messages[0].id}"
     if not await limiter.wait_turn(should_stop):
         job["current"] = ""
@@ -709,6 +822,13 @@ async def send_post(job, messages, should_stop):
                 return "stopped"
             try:
                 await send_once(job, messages)
+                if dup_keys:
+                    seen = seen_for(job)
+                    for k in dup_keys:
+                        if k not in seen:
+                            seen.append(k)
+                    del seen[:-30000]
+                    save()
                 return "sent"
             except FloodWaitError as exc:
                 wait = exc.seconds + 5
@@ -1157,6 +1277,7 @@ HELP = (
     "/resumeall - resume all paused forwarding\n"
     "/newposts on - new posts auto-forward ON for all (off = stop)\n"
     "/stats - total forwarded / skipped / failed\n"
+    "/duplicates on - skip same post twice (off = allow)\n"
     "/menu - main menu buttons\n"
     "/cancel - cancel adding a forwarding\n\n"
     "Good to know:\n"
@@ -1484,6 +1605,26 @@ async def stats_cmd(event):
         f"Speed: {state['speed']} posts/minute"
         + (f"\nSkipping files over {state['max_mb']} MB" if state.get("max_mb") else "")
         + f"\nVersion: {VERSION}",
+        buttons=main_menu())
+
+
+@bot.on(events.NewMessage(pattern=r"^/duplicates(?:\s+(on|off))?\s*$"))
+async def duplicates_cmd(event):
+    if not is_allowed(event.sender_id):
+        return
+    arg = event.pattern_match.group(1)
+    if arg:
+        state["skip_duplicates"] = arg == "on"
+        save()
+    total = sum(len(v) for v in state.get("seen_media", {}).values())
+    await event.respond(
+        "♻️ Duplicate detection is "
+        + ("ON: same photo/video/text will not be sent twice to the "
+           "same destination, even from different sources."
+           if state.get("skip_duplicates", True)
+           else "OFF: duplicates are allowed.")
+        + f"\nRemembered posts: {total}"
+        + "\nSend /duplicates on or /duplicates off to change.",
         buttons=main_menu())
 
 
@@ -1889,6 +2030,7 @@ async def main():
                 BotCommand("newposts", "New posts auto-forward on/off for all"),
                 BotCommand("speed", "Posts per minute, e.g. /speed 30"),
                 BotCommand("maxsize", "Skip big files, e.g. /maxsize 50 (0=off)"),
+                BotCommand("duplicates", "Duplicate detection on/off"),
                 BotCommand("cancel", "Cancel adding a forwarding"),
                 BotCommand("help", "How to use this bot"),
             ]))
